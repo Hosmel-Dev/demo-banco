@@ -1,0 +1,187 @@
+name: Deploy Lambda release
+
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: demo-banco-lambda-production
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: us-east-2
+      AWS_ACCOUNT_ID: '554595011592'
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      AWS_PAGER: ''
+
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate the release
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Use a tag such as v1.1.0.'
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo 'The release commit must already be in main.'
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Assume the AWS deployment role
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
+
+      - name: Build, test and deploy
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+
+          registry="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          image_tag="$RELEASE_TAG-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          aws ecr get-login-password |
+            docker login --username AWS --password-stdin "$registry"
+
+          cat > "$work/health-event.json" <<'JSON'
+          {
+            "version": "2.0",
+            "routeKey": "GET /actuator/health",
+            "rawPath": "/actuator/health",
+            "rawQueryString": "",
+            "headers": {"host": "localhost"},
+            "requestContext": {
+              "stage": "$default",
+              "http": {
+                "method": "GET",
+                "path": "/actuator/health",
+                "protocol": "HTTP/1.1",
+                "sourceIp": "127.0.0.1",
+                "userAgent": "github-actions"
+              }
+            },
+            "isBase64Encoded": false
+          }
+          JSON
+
+          build_image() {
+            local service=$1 test_url=$2
+            local repository="$registry/demo-banco/$service-service"
+            local metadata="$work/$service-image.json"
+            docker buildx build --file deploy/lambda/Dockerfile \
+              --target "$service" --platform linux/amd64 \
+              --build-arg "MODULE=$service-service" \
+              --build-arg "TEST_R2DBC_URL=$test_url" \
+              --provenance=false --sbom=false --push \
+              --tag "$repository:$image_tag" --metadata-file "$metadata" . >&2
+            local digest
+            digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")
+            printf '%s@%s\n' "$repository" "$digest"
+          }
+
+          publish_and_test() {
+            local function=$1 image=$2 revision version
+            revision=$(aws lambda get-function --function-name "$function" \
+              --query Configuration.RevisionId --output text)
+            version=$(aws lambda update-function-code --function-name "$function" \
+              --revision-id "$revision" --image-uri "$image" --publish \
+              --query Version --output text)
+            [[ "$version" =~ ^[1-9][0-9]*$ ]]
+
+            aws lambda wait function-updated-v2 --function-name "$function"
+            aws lambda wait published-version-active --function-name "$function" \
+              --qualifier "$version"
+
+            aws lambda invoke --function-name "$function" --qualifier "$version" \
+              --cli-read-timeout 150 --payload "fileb://$work/health-event.json" \
+              "$work/$function-body.json" > "$work/$function-invoke.json"
+
+            if ! jq -e --arg version "$version" \
+              '.StatusCode == 200 and .ExecutedVersion == $version and .FunctionError == null' \
+              "$work/$function-invoke.json" >/dev/null ||
+              ! jq -e '.statusCode == 200 and (.body | fromjson | .status == "UP")' \
+              "$work/$function-body.json" >/dev/null; then
+              echo "Health check failed for $function:$version. Check CloudWatch Logs." >&2
+              return 1
+            fi
+
+            echo "$function:$version returned 200 / UP" >&2
+            printf '%s\n' "$version"
+          }
+
+          functions=(demo-banco-account demo-banco-account demo-banco-transaction)
+          aliases=(publico interno publico)
+          previous_versions=()
+          previous_revisions=()
+          promoted_revisions=()
+
+          for i in "${!aliases[@]}"; do
+            state=$(aws lambda get-alias --function-name "${functions[i]}" \
+              --name "${aliases[i]}" --output json)
+            previous_versions[i]=$(jq -er '.FunctionVersion' <<< "$state")
+            previous_revisions[i]=$(jq -er '.RevisionId' <<< "$state")
+          done
+
+          account_image=$(build_image account 'r2dbc:mysql://127.0.0.1:3306/ci')
+          transaction_image=$(build_image transaction 'r2dbc:postgresql://127.0.0.1:5432/ci')
+          account_version=$(publish_and_test demo-banco-account "$account_image")
+          transaction_version=$(publish_and_test demo-banco-transaction "$transaction_image")
+          candidates=("$account_version" "$account_version" "$transaction_version")
+
+          for i in "${!aliases[@]}"; do
+            if promoted_revision=$(aws lambda update-alias --function-name "${functions[i]}" \
+              --name "${aliases[i]}" --function-version "${candidates[i]}" \
+              --revision-id "${previous_revisions[i]}" --query RevisionId --output text); then
+              promoted_revisions[i]=$promoted_revision
+              continue
+            fi
+
+            state=$(aws lambda get-alias --function-name "${functions[i]}" \
+              --name "${aliases[i]}" --output json || true)
+            if [[ -n "$state" ]] &&
+              [[ "$(jq -r '.FunctionVersion' <<< "$state")" == "${candidates[i]}" ]]; then
+              promoted_revisions[i]=$(jq -er '.RevisionId' <<< "$state")
+              continue
+            fi
+
+            echo "Could not promote ${functions[i]}:${aliases[i]}. Reverting prior alias updates." >&2
+            for (( j=i-1; j>=0; j-- )); do
+              if ! aws lambda update-alias --function-name "${functions[j]}" \
+                --name "${aliases[j]}" --function-version "${previous_versions[j]}" \
+                --revision-id "${promoted_revisions[j]}" >/dev/null; then
+                echo "Check ${functions[j]}:${aliases[j]} manually." >&2
+              fi
+            done
+            exit 1
+          done
+
+          {
+            printf '### Demo Banco %s\n\n' "$RELEASE_TAG"
+            printf -- '- Cuentas, `publico` e `interno` → versión `%s`\n' "$account_version"
+            printf -- '- Transacciones, `publico` → versión `%s`\n' "$transaction_version"
+          } >> "$GITHUB_STEP_SUMMARY"
