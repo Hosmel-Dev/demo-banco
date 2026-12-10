@@ -1,0 +1,21 @@
+server:
+  port: 8100
+spring:
+  flyway:
+    enabled: false
+  r2dbc:
+    pool:
+      initial-size: 0
+      max-size: 2
+bank:
+  jwt:
+    public-key: /opt/account/public.pem
+    private-key: /tmp/account-private.pem
+  internal:
+    debit:
+      key: ${BANK_INTERNAL_DEBIT_KEY}
+management:
+  tracing:
+    export:
+      zipkin:
+        enabled: false

@@ -1,0 +1,12 @@
+spring:
+  flyway:
+    enabled: false
+  r2dbc:
+    pool:
+      initial-size: 0
+      max-size: 2
+management:
+  tracing:
+    export:
+      zipkin:
+        enabled: false
